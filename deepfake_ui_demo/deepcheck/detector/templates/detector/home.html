@@ -1,0 +1,202 @@
+{% extends 'detector/base.html' %}
+{% load static %}
+{% block content %}
+
+<section class="card">
+  <h2>Upload an audio or video file</h2>
+  <form id="upload-form" action="{% url 'upload' %}" method="post" enctype="multipart/form-data" class="stack">
+    {% csrf_token %}
+    <input type="file" name="file" id="file-input"
+           accept=".wav,.mp3,.flac,.ogg,.m4a,.mp4,.mov,.mkv,.avi,.webm" required>
+    <button type="submit" id="upload-btn">Analyze</button>
+  </form>
+  <p class="muted small">Supported: WAV/MP3/FLAC/OGG/M4A (audio) and MP4/MOV/MKV/AVI/WEBM (video).</p>
+  <details>
+    <summary>API</summary>
+    <pre>curl -F "file=@path/to/audio_or_video" http://localhost:8000/api/predict/</pre>
+  </details>
+</section>
+
+<!-- Make sure a CSRF cookie is set for fetch -->
+<form style="display:none">{% csrf_token %}</form>
+
+<section class="card" style="padding:1rem; border:1px solid #eee; border-radius:8px; margin-top:1rem;">
+  <h3>Record audio (beta)</h3>
+  <div id="rec-ui" style="display:flex; gap:.5rem; align-items:center; flex-wrap:wrap;">
+    <button type="button" id="rec-btn">Start</button>
+    <button type="button" id="stop-btn" disabled>Stop</button>
+    <button type="button" id="send-btn" disabled>Analyze</button>
+    <span id="status" style="margin-left:.5rem;">Idle</span>
+    <audio id="preview" controls style="display:none; width:100%;"></audio>
+  </div>
+
+  <!-- Safari/iOS fallback: opens native voice recorder via file input -->
+  <div id="safari-fallback" style="margin-top:.75rem; display:none;">
+    <label>
+      Or record via device:
+      <input type="file" id="capture-input" accept="audio/*" capture>
+    </label>
+  </div>
+</section>
+
+<section id="results" class="card" style="margin-top:1rem; display:none;">
+  <h3>Result</h3>
+  <div id="result-body" class="stack"></div>
+</section>
+
+<script>
+(function() {
+  // ---------- helpers ----------
+  function getCookie(name) {
+    const m = document.cookie.match('(^|;)\\s*' + name + '\\s*=\\s*([^;]+)');
+    return m ? m.pop() : '';
+  }
+  function showResult(data) {
+    const box = document.getElementById('results');
+    const body = document.getElementById('result-body');
+    const lines = [];
+    if (typeof data.proba === 'number') {
+      lines.push(`<p><strong>AI score:</strong> ${(data.proba*100).toFixed(1)}%</p>`);
+    }
+    if (data.language) {
+      lines.push(`<p><strong>Language:</strong> ${escapeHtml(data.language)}</p>`);
+    }
+    if (data.transcript) {
+      lines.push(`<p><strong>Transcript:</strong><br>${escapeHtml(data.transcript)}</p>`);
+    }
+    if (data.explanation) {
+      lines.push(`<p><strong>Explanation:</strong><br>${escapeHtml(data.explanation)}</p>`);
+    }
+    body.innerHTML = lines.join('\n') || '<p>No details.</p>';
+    box.style.display = 'block';
+    window.scrollTo({ top: box.offsetTop - 16, behavior: 'smooth' });
+  }
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => (
+      { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]
+    ));
+  }
+
+  // ---------- upload (AJAX) ----------
+  const uploadForm = document.getElementById('upload-form');
+  const uploadBtn = document.getElementById('upload-btn');
+  uploadForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(uploadForm);
+    uploadBtn.disabled = true;
+    try {
+      const resp = await fetch(uploadForm.action, {
+        method: 'POST',
+        body: fd,
+        headers: { 'X-CSRFToken': getCookie('csrftoken') }
+      });
+      const text = await resp.text();
+      let data;
+      try { data = JSON.parse(text); } catch (_) { data = { ok:false, error:text }; }
+      if (!resp.ok || !data.ok) throw new Error(data.error || text || 'Upload failed');
+      showResult(data);
+    } catch (err) {
+      alert('Upload error: ' + err.message);
+    } finally {
+      uploadBtn.disabled = false;
+    }
+  });
+
+  // ---------- recording ----------
+  const recBtn   = document.getElementById('rec-btn');
+  const stopBtn  = document.getElementById('stop-btn');
+  const sendBtn  = document.getElementById('send-btn');
+  const statusEl = document.getElementById('status');
+  const preview  = document.getElementById('preview');
+  const fallback = document.getElementById('safari-fallback');
+
+  let mediaRecorder, chunks = [], mime = null, stream = null, ext = 'webm';
+
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/ogg;codecs=opus',
+    'audio/webm',
+    'audio/ogg'
+  ];
+  mime = (window.MediaRecorder && MediaRecorder.isTypeSupported)
+         ? candidates.find(t => MediaRecorder.isTypeSupported(t))
+         : null;
+
+  if (!window.MediaRecorder || !mime) {
+    // Safari/iOS fallback – use file input with capture
+    fallback.style.display = 'block';
+    const cap = document.getElementById('capture-input');
+    cap.addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (file) await uploadBlob(file, file.name);
+    });
+  } else {
+    ext = mime.includes('ogg') ? 'ogg' : 'webm';
+  }
+
+  recBtn.addEventListener('click', async () => {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      chunks = [];
+      mediaRecorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+      mediaRecorder.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+      mediaRecorder.onstop = () => {
+        const blob = new Blob(chunks, { type: mime || 'audio/webm' });
+        preview.src = URL.createObjectURL(blob);
+        preview.style.display = 'block';
+        sendBtn.disabled = false;
+        statusEl.textContent = 'Recorded';
+      };
+      mediaRecorder.start();
+      recBtn.disabled = true;
+      stopBtn.disabled = false;
+      sendBtn.disabled = true;
+      statusEl.textContent = 'Recording...';
+    } catch (err) {
+      console.error(err);
+      alert('Could not start recording: ' + err.message);
+    }
+  });
+
+  stopBtn.addEventListener('click', () => {
+    stopBtn.disabled = true;
+    recBtn.disabled = false;
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+    if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  });
+
+  sendBtn.addEventListener('click', async () => {
+    const blob = new Blob(chunks, { type: mime || 'audio/webm' });
+    await uploadBlob(blob, 'recording.' + ext);
+  });
+
+  async function uploadBlob(blob, filename) {
+    statusEl.textContent = 'Uploading...';
+    recBtn.disabled = true; stopBtn.disabled = true; sendBtn.disabled = true;
+    try {
+      const fd = new FormData();
+      fd.append('audio_file', blob, filename);
+      const resp = await fetch("{% url 'api_record' %}", {
+        method: 'POST',
+        body: fd,
+        headers: { 'X-CSRFToken': getCookie('csrftoken') }
+      });
+      const text = await resp.text();
+      let data;
+      try { data = JSON.parse(text); } catch (_) { data = { ok:false, error:text }; }
+      if (!resp.ok || !data.ok) throw new Error(data.error || text || 'Recording failed');
+      statusEl.textContent = 'Done';
+      showResult(data);
+    } catch (e) {
+      console.error(e);
+      alert('Upload failed: ' + e.message);
+      statusEl.textContent = 'Failed';
+    } finally {
+      recBtn.disabled = false; stopBtn.disabled = true;
+    }
+  }
+})();
+</script>
+
+{% endblock %}
+

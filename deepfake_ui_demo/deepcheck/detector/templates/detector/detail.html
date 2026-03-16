@@ -1,0 +1,10 @@
+
+{% extends 'detector/base.html' %}
+{% block content %}
+  <section class="card">
+    <h2>Result</h2>
+    <p><strong>Prediction:</strong> {{ s.label }} (P(AI) = {{ s.probability_ai|floatformat:3 }})</p>
+    <p><strong>File:</strong> <a href="{{ s.file.url }}" target="_blank">{{ s.file.name }}</a></p>
+    <a href="{% url 'home' %}" class="btn">Analyze another</a>
+  </section>
+{% endblock %}
